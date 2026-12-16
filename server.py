@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""
+Carrilliza External - servidor de licencias (sin dependencias externas)
+
+Endpoints:
+  GET  /issue?hwid=XXXX           genera (o devuelve) una key de 4 horas ligada al HWID
+  GET  /issue                     pagina para escribir el HWID y generar la key
+  POST /activate                  {key, hwid} -> valida, activa y devuelve manifest
+  POST /verify                    {key, hwid} -> valida licencia vigente
+  GET  /manifest.json             version actual del cheat + sha256 + url de descarga
+  GET  /download/Externalxbox.exe descarga el exe publicado
+  POST /admin/publish?token=...&version=1.0.1   (body = exe) publica actualizacion
+  GET  /admin/keys?token=...      lista keys
+  POST /admin/revoke?token=...&key=XXXX-...     revoca una key
+
+Variables de entorno:
+  PORT=8080
+  BASE_URL=https://tu-dominio.com     (sin / final; se usa para la url de descarga)
+  ADMIN_TOKEN=cambia-esto
+  LICENSE_HOURS=4
+  DATA_DIR=./data
+  DIST_DIR=./dist
+"""
+import hashlib
+import html
+import json
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "8080"))
+BASE_URL = os.environ.get("BASE_URL", f"http://127.0.0.1:{PORT}").rstrip("/")
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "cambia-esto")
+LANDING_TOKEN = os.environ.get("LANDING_TOKEN", "cambia-este-token-landing")
+LICENSE_HOURS = float(os.environ.get("LICENSE_HOURS", "4"))
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("DATA_DIR", os.path.join(ROOT, "data"))
+DIST_DIR = os.environ.get("DIST_DIR", os.path.join(ROOT, "dist"))
+DB_FILE = os.path.join(DATA_DIR, "db.json")
+MANIFEST_FILE = os.path.join(DIST_DIR, "manifest.json")
+EXE_FILE = os.path.join(DIST_DIR, "Externalxbox.exe")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(DIST_DIR, exist_ok=True)
+
+LOCK = threading.Lock()
+ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def load_db():
+    if not os.path.exists(DB_FILE):
+        return {"keys": {}, "revoked": []}
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            db = json.load(f)
+            db.setdefault("keys", {})
+            db.setdefault("revoked", [])
+            return db
+    except Exception:
+        return {"keys": {}, "revoked": []}
+
+
+def save_db(db):
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=1)
+    os.replace(tmp, DB_FILE)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def get_manifest():
+    m = None
+    if os.path.exists(MANIFEST_FILE):
+        try:
+            with open(MANIFEST_FILE, "r", encoding="utf-8") as f:
+                m = json.load(f)
+        except Exception:
+            m = None
+    if m is None and os.path.exists(EXE_FILE):
+        m = {
+            "version": "1.0.0",
+            "file": "Externalxbox.exe",
+            "sha256": sha256_file(EXE_FILE),
+            "size": os.path.getsize(EXE_FILE),
+            "url": "/download/Externalxbox.exe",
+            "published_at": int(time.time()),
+        }
+        with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
+            json.dump(m, f, indent=1)
+    if m is None:
+        return None
+    m = dict(m)
+    if m.get("url", "").startswith("/"):
+        m["url"] = BASE_URL + m["url"]
+    return m
+
+
+def norm_key(k):
+    k = re.sub(r"[^A-Za-z0-9]", "", (k or "")).upper()
+    if len(k) != 16:
+        return (k or "").upper()
+    return "-".join(k[i:i + 4] for i in range(0, 16, 4))
+
+
+def norm_hwid(h):
+    h = re.sub(r"[^A-Za-z0-9\-]", "", (h or "")).upper()
+    return h
+
+
+def valid_hwid(h):
+    return bool(re.fullmatch(r"[A-Z0-9\-]{12,64}", h))
+
+
+def gen_key():
+    while True:
+        raw = "".join(secrets.choice(ALPHABET) for _ in range(16))
+        k = "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+        if not os.path.exists(DB_FILE) or k not in load_db()["keys"]:
+            return k
+
+
+def issue_key(hwid):
+    """Genera una key nueva. Si hwid viene vacio queda SIN ligar y se ata al
+    primer dispositivo que la active. Si hwid viene, reutiliza la key activa
+    de ese mismo hwid."""
+    now = int(time.time())
+    with LOCK:
+        db = load_db()
+        if hwid:
+            for k, rec in db["keys"].items():
+                if rec.get("hwid") == hwid and rec.get("expires", 0) > now and k not in db.get("revoked", []):
+                    return k, rec
+        key = gen_key()
+        rec = {
+            "hwid": hwid or "",
+            "issued": now,
+            "expires": now + int(LICENSE_HOURS * 3600),
+            "hours": LICENSE_HOURS,
+            "activated": False,
+            "last_seen": 0,
+        }
+        db["keys"][key] = rec
+        save_db(db)
+        return key, rec
+
+
+PAGE_CSS = """
+*{box-sizing:border-box}body{margin:0;background:#0d0d11;color:#f2f2f5;font-family:'Segoe UI',Arial,sans-serif;
+display:flex;min-height:100vh;align-items:center;justify-content:center}
+.card{width:min(520px,94vw);background:#16161c;border:1px solid #2a2a35;border-radius:16px;padding:28px;
+box-shadow:0 18px 60px rgba(0,0,0,.5)}
+h1{margin:0 0 4px;font-size:24px;letter-spacing:.5px}
+h1 span{color:#e8263a}
+p{color:#a9a9b8;font-size:14px;line-height:1.45;margin:8px 0}
+label{display:block;font-size:12px;color:#8f8f9f;margin:16px 0 6px;text-transform:uppercase;letter-spacing:1px}
+input{width:100%;padding:12px 14px;border-radius:10px;border:1px solid #333342;background:#0f0f14;color:#fff;
+font-size:15px;outline:none;font-family:Consolas,monospace}
+input:focus{border-color:#e8263a}
+.btn{display:inline-block;margin-top:18px;width:100%;padding:13px;border:0;border-radius:10px;cursor:pointer;
+background:linear-gradient(135deg,#e8263a,#a8122a);color:#fff;font-weight:700;font-size:15px;text-align:center;
+text-decoration:none}
+.btn:hover{filter:brightness(1.12)}
+.keybox{margin-top:18px;padding:18px;border-radius:12px;background:#0f0f14;border:1px dashed #e8263a;
+font-family:Consolas,monospace;font-size:26px;letter-spacing:2px;text-align:center;color:#fff;user-select:all}
+.small{font-size:12px;color:#8f8f9f;margin-top:12px;line-height:1.5}
+.ok{color:#5cff9a}.warn{color:#ffbe1e}
+"""
+
+
+def render_page(title, body):
+    return f"""<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html.escape(title)}</title><style>{PAGE_CSS}</style></head>
+<body><div class="card">{body}</div></body></html>"""
+
+
+def page_issue_form(message=""):
+    body = f"""
+    <h1>Carrilliza <span>External</span></h1>
+    <p>Completa el paso de LootLabs y luego pega aqui tu HWID para recibir una key de {int(LICENSE_HOURS)} horas.</p>
+    {f'<p class="warn">{html.escape(message)}</p>' if message else ''}
+    <form method="POST" action="/issue">
+      <label>Tu HWID (copialo del loader)</label>
+      <input name="hwid" placeholder="XXXX-XXXX-XXXX-..." autocomplete="off" required>
+      <button class="btn" type="submit">Generar mi key</button>
+    </form>
+    <div class="small">La key queda ligada a esta PC. Si la usas en otra PC no funcionara.</div>
+    """
+    return render_page("Carrilliza External - Obtener key", body)
+
+
+def page_key(key, rec):
+    rem = max(0, rec["expires"] - int(time.time()))
+    mins = rem // 60
+    if rec.get("hwid"):
+        bind = f"Ligada a: {html.escape(rec['hwid'])}"
+    else:
+        bind = "Sin ligar: se atara al primer dispositivo que la use."
+    body = f"""
+    <h1>Carrilliza <span>External</span></h1>
+    <p class="ok">Pago verificado. Esta es tu key:</p>
+    <div class="keybox" id="key">{html.escape(key)}</div>
+    <button class="btn" onclick="navigator.clipboard.writeText(document.getElementById('key').innerText).then(()=>{{this.innerText='Copiado al portapapeles';}}).catch(()=>{{this.innerText='Selecciona y copia la key';}});">Copiar key</button>
+    <div class="small">Key valida por {rec.get('hours', LICENSE_HOURS)} horas (aprox. {mins} min restantes).<br>
+    {bind}<br><br>
+    Vuelve al loader, pega la key y pulsa <b>Entrar</b>.</div>
+    """
+    return render_page("Carrilliza External - Tu key", body)
+
+
+def page_newkey():
+    body = f"""
+    <h1>Carrilliza <span>External</span></h1>
+    <p>Completaste la tarea. Pulsa el boton para recibir tu key de {int(LICENSE_HOURS)} horas.</p>
+    <form method="POST" action="">
+      <button class="btn" type="submit">Generar mi key</button>
+    </form>
+    <div class="small">La key se ata automaticamente al primer dispositivo que la use. No hace falta escribir nada.</div>
+    """
+    return render_page("Carrilliza External - Obtener key", body)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "CarrillizaLicense/1.0"
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+        sys.stdout.flush()
+
+    def _send(self, code, body=b"", ctype="application/json", headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if headers:
+            for k, v in headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj).encode("utf-8"), "application/json")
+
+    def _html(self, code, text):
+        self._send(code, text.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _body(self, limit=300 * 1024 * 1024):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n < 0 or n > limit:
+            return None
+        return self.rfile.read(n) if n else b""
+
+    def _read_json(self):
+        raw = self._body(1024 * 64)
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {}
+
+    def _check_admin(self, qs):
+        tok = (qs.get("token") or [""])[0]
+        return tok == ADMIN_TOKEN
+
+    def _check_landing(self, qs):
+        tok = (qs.get("token") or [""])[0]
+        return tok == LANDING_TOKEN or tok == ADMIN_TOKEN
+
+    # ---------------- GET ----------------
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        path = u.path
+        qs = urllib.parse.parse_qs(u.query)
+
+        if path == "/" or path == "/health":
+            return self._json(200, {"ok": True, "service": "carrilliza-license"})
+
+        if path == "/issue":
+            if not self._check_landing(qs):
+                return self._html(403, page_issue_form("Acceso no autorizado."))
+            hwid = norm_hwid((qs.get("hwid") or [""])[0])
+            if hwid:
+                if not valid_hwid(hwid):
+                    return self._html(400, page_issue_form("HWID invalido."))
+                key, rec = issue_key(hwid)
+                return self._html(200, page_key(key, rec))
+            return self._html(200, page_issue_form())
+
+        if path == "/newkey":
+            if not self._check_landing(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            return self._html(200, page_newkey())
+
+        if path == "/manifest.json":
+            m = get_manifest()
+            if not m:
+                return self._json(503, {"ok": False, "error": "SIN_ACTUALIZACION"})
+            return self._json(200, m)
+
+        if path == "/download/Externalxbox.exe":
+            if not os.path.exists(EXE_FILE):
+                return self._json(404, {"ok": False, "error": "NO_ENCONTRADO"})
+            with open(EXE_FILE, "rb") as f:
+                data = f.read()
+            return self._send(200, data, "application/octet-stream", {
+                "Content-Disposition": 'attachment; filename="Externalxbox.exe"'
+            })
+
+        if path == "/admin/keys":
+            if not self._check_admin(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            with LOCK:
+                db = load_db()
+            return self._json(200, {"ok": True, "keys": db["keys"], "revoked": db.get("revoked", [])})
+
+        return self._json(404, {"ok": False, "error": "NO_ENCONTRADO"})
+
+    # ---------------- POST ----------------
+    def do_POST(self):
+        u = urllib.parse.urlsplit(self.path)
+        path = u.path
+        qs = urllib.parse.parse_qs(u.query)
+
+        if path == "/newkey":
+            if not self._check_landing(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            key, rec = issue_key("")
+            with LOCK:
+                db = load_db()
+                db["keys"][key]["hwid"] = ""
+                save_db(db)
+            fmt = (qs.get("format") or [""])[0]
+            if fmt == "html":
+                return self._html(200, page_key(key, rec))
+            return self._json(200, {
+                "ok": True,
+                "key": key,
+                "expires": rec["expires"],
+                "hours": rec.get("hours", LICENSE_HOURS),
+            })
+
+        if path == "/issue":
+            if not self._check_landing(qs):
+                return self._html(403, page_issue_form("Acceso no autorizado."))
+            raw = self._body(1024 * 64) or b""
+            form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"))
+            hwid = norm_hwid((form.get("hwid") or [""])[0])
+            if not valid_hwid(hwid):
+                return self._html(400, page_issue_form("HWID invalido."))
+            key, rec = issue_key(hwid)
+            return self._html(200, page_key(key, rec))
+
+        if path == "/activate" or path == "/verify":
+            d = self._read_json()
+            key = norm_key(d.get("key"))
+            hwid = norm_hwid(d.get("hwid"))
+            if not key or not hwid:
+                return self._json(400, {"ok": False, "error": "FALTAN_DATOS"})
+            now = int(time.time())
+            is_verify = (path == "/verify")
+            with LOCK:
+                db = load_db()
+                if key in db.get("revoked", []):
+                    return self._json(403, {"ok": False, "error": "KEY_REVOCADA"})
+                rec = db["keys"].get(key)
+                if not rec:
+                    return self._json(403, {"ok": False, "error": "KEY_INVALIDA"})
+                owner = rec.get("hwid") or ""
+                if owner and owner != hwid:
+                    return self._json(403, {"ok": False, "error": "KEY_LIGADA_A_OTRA_PC"})
+                if not owner:
+                    # key nueva sin ligar: solo se ata en /activate, nunca en /verify
+                    if is_verify:
+                        return self._json(403, {"ok": False, "error": "KEY_SIN_ACTIVAR"})
+                    rec["hwid"] = hwid
+                if now > rec.get("expires", 0):
+                    return self._json(403, {"ok": False, "error": "KEY_EXPIRADA", "expires": rec.get("expires", 0)})
+                rec["last_seen"] = now
+                rec["activated"] = True
+                db["keys"][key] = rec
+                save_db(db)
+            m = get_manifest()
+            return self._json(200, {
+                "ok": True,
+                "key": key,
+                "expires": rec["expires"],
+                "expires_in": max(0, rec["expires"] - now),
+                "server_time": now,
+                "manifest": m,
+            })
+
+        if path == "/admin/publish":
+            if not self._check_admin(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            data = self._body()
+            if not data or len(data) < 1024 or data[:2] != b"MZ":
+                return self._json(400, {"ok": False, "error": "EXE_INVALIDO"})
+            version = (qs.get("version") or [time.strftime("%Y.%m.%d-%H%M")])[0]
+            tmp = EXE_FILE + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, EXE_FILE)
+            m = {
+                "version": version,
+                "file": "Externalxbox.exe",
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+                "url": "/download/Externalxbox.exe",
+                "published_at": int(time.time()),
+            }
+            with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
+                json.dump(m, f, indent=1)
+            return self._json(200, {"ok": True, "manifest": get_manifest()})
+
+        if path == "/admin/revoke":
+            if not self._check_admin(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            key = norm_key((qs.get("key") or [""])[0])
+            with LOCK:
+                db = load_db()
+                if key in db["keys"]:
+                    rev = db.setdefault("revoked", [])
+                    if key not in rev:
+                        rev.append(key)
+                    save_db(db)
+                    return self._json(200, {"ok": True, "revoked": key})
+            return self._json(404, {"ok": False, "error": "KEY_INVALIDA"})
+
+        return self._json(404, {"ok": False, "error": "NO_ENCONTRADO"})
+
+
+def main():
+    m = get_manifest()
+    print("=" * 60)
+    print(" Carrilliza External - License Server")
+    print(f" URL base   : {BASE_URL}")
+    print(f" Admin token: {ADMIN_TOKEN}")
+    print(f" Landing tok: {LANDING_TOKEN}")
+    print(f" Licencia   : {LICENSE_HOURS:g} horas")
+    print(f" Cheat      : {(m or {}).get('version', 'NO PUBLICADO')}")
+    print("=" * 60)
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
