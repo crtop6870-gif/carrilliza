@@ -37,7 +37,9 @@ PORT = int(os.environ.get("PORT", "8080"))
 BASE_URL = os.environ.get("BASE_URL", f"http://127.0.0.1:{PORT}").rstrip("/")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "cambia-esto")
 LANDING_TOKEN = os.environ.get("LANDING_TOKEN", "cambia-este-token-landing")
+POSTBACK_TOKEN = os.environ.get("POSTBACK_TOKEN", LANDING_TOKEN + "-pb")
 LICENSE_HOURS = float(os.environ.get("LICENSE_HOURS", "4"))
+TICKET_TTL = int(os.environ.get("TICKET_TTL", "1800"))
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(ROOT, "data"))
 DIST_DIR = os.environ.get("DIST_DIR", os.path.join(ROOT, "dist"))
@@ -54,15 +56,16 @@ ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 def load_db():
     if not os.path.exists(DB_FILE):
-        return {"keys": {}, "revoked": []}
+        return {"keys": {}, "revoked": [], "tickets": {}}
     try:
         with open(DB_FILE, "r", encoding="utf-8") as f:
             db = json.load(f)
             db.setdefault("keys", {})
             db.setdefault("revoked", [])
+            db.setdefault("tickets", {})
             return db
     except Exception:
-        return {"keys": {}, "revoked": []}
+        return {"keys": {}, "revoked": [], "tickets": {}}
 
 
 def save_db(db):
@@ -129,6 +132,85 @@ def gen_key():
         k = "-".join(raw[i:i + 4] for i in range(0, 16, 4))
         if not os.path.exists(DB_FILE) or k not in load_db()["keys"]:
             return k
+
+
+def gen_ticket():
+    return secrets.token_urlsafe(24)
+
+
+def create_ticket(ip=""):
+    """Crea un ticket de un solo uso. Solo sirve si LootLabs manda el postback
+    con ese click_id y luego la landing lo canjea por una key."""
+    now = int(time.time())
+    with LOCK:
+        db = load_db()
+        tickets = db["tickets"]
+        # limpiar viejos
+        for tid in [t for t, r in tickets.items() if r.get("expires", 0) + 7200 < now]:
+            tickets.pop(tid, None)
+        # limite por IP: max 12 tickets por hora
+        if ip:
+            recent = [r for r in tickets.values() if r.get("ip") == ip and r.get("created", 0) > now - 3600]
+            if len(recent) >= 12:
+                return None
+        tid = gen_ticket()
+        tickets[tid] = {
+            "created": now,
+            "expires": now + TICKET_TTL,
+            "ip": ip,
+            "completed": False,
+            "used": False,
+        }
+        save_db(db)
+        return tid
+
+
+def get_ticket(tid):
+    with LOCK:
+        db = load_db()
+        rec = db["tickets"].get(tid)
+        if not rec:
+            return None
+        if rec.get("expires", 0) < int(time.time()):
+            return None
+        return dict(rec)
+
+
+def complete_ticket(tid, ip="", unique_id=""):
+    now = int(time.time())
+    with LOCK:
+        db = load_db()
+        rec = db["tickets"].get(tid)
+        if not rec or rec.get("expires", 0) < now or rec.get("used"):
+            return False
+        rec["completed"] = True
+        rec["completed_at"] = now
+        rec["postback_ip"] = ip
+        rec["unique_id"] = unique_id
+        db["tickets"][tid] = rec
+        save_db(db)
+        return True
+
+
+def consume_ticket(tid):
+    """Devuelve (ok, code). Marca el ticket como usado solo si estaba completado."""
+    now = int(time.time())
+    with LOCK:
+        db = load_db()
+        rec = db["tickets"].get(tid)
+        if not rec:
+            return False, "TICKET_INVALIDO"
+        if rec.get("used"):
+            return False, "TICKET_USADO"
+        if rec.get("expires", 0) < now:
+            return False, "TICKET_EXPIRADO"
+        if not rec.get("completed"):
+            return False, "TICKET_PENDIENTE"
+        rec["used"] = True
+        rec["used_at"] = now
+        db["tickets"][tid] = rec
+        save_db(db)
+        return True, ""
 
 
 def issue_key(hwid):
@@ -307,6 +389,48 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"ok": False, "error": "FORBIDDEN"})
             return self._html(200, page_newkey())
 
+        if path == "/start":
+            if not self._check_landing(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            ip = (qs.get("ip") or [""])[0][:64]
+            tid = create_ticket(ip)
+            if not tid:
+                return self._json(429, {"ok": False, "error": "DEMASIADOS_INTENTOS"})
+            rec = get_ticket(tid) or {}
+            return self._json(200, {
+                "ok": True,
+                "ticket": tid,
+                "expires": rec.get("expires", int(time.time()) + TICKET_TTL),
+            })
+
+        if path == "/ticket_status":
+            if not self._check_landing(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            tid = (qs.get("ticket") or [""])[0]
+            rec = get_ticket(tid)
+            if not rec:
+                return self._json(404, {"ok": False, "error": "TICKET_INVALIDO"})
+            return self._json(200, {
+                "ok": True,
+                "completed": bool(rec.get("completed")),
+                "used": bool(rec.get("used")),
+                "expires": rec.get("expires", 0),
+            })
+
+        if path == "/postback" or path.startswith("/postback/"):
+            tok = (qs.get("token") or [""])[0]
+            if not tok and path.startswith("/postback/"):
+                tok = path[len("/postback/"):]
+            if tok != POSTBACK_TOKEN:
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            click_id = (qs.get("click_id") or [""])[0]
+            ip = (qs.get("ip") or [""])[0][:64]
+            unique_id = (qs.get("unique_id") or [""])[0][:128]
+            if not click_id:
+                return self._json(400, {"ok": False, "error": "FALTA_CLICK_ID"})
+            ok = complete_ticket(click_id, ip, unique_id)
+            return self._json(200, {"ok": ok})
+
         if path == "/manifest.json":
             m = get_manifest()
             if not m:
@@ -338,14 +462,24 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(u.query)
 
         if path == "/newkey":
-            if not self._check_landing(qs):
+            raw = self._body(1024 * 64) or b""
+            form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"))
+            tok = (qs.get("token") or form.get("token") or [""])[0]
+            if not (tok == LANDING_TOKEN or tok == ADMIN_TOKEN):
                 return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            ticket = (qs.get("ticket") or form.get("ticket") or [""])[0]
+            if not (tok == ADMIN_TOKEN and not ticket):
+                if not ticket:
+                    return self._json(403, {"ok": False, "error": "TICKET_REQUERIDO"})
+                ok, code = consume_ticket(ticket)
+                if not ok:
+                    return self._json(403, {"ok": False, "error": code})
             key, rec = issue_key("")
             with LOCK:
                 db = load_db()
                 db["keys"][key]["hwid"] = ""
                 save_db(db)
-            fmt = (qs.get("format") or [""])[0]
+            fmt = (qs.get("format") or form.get("format") or [""])[0]
             if fmt == "html":
                 return self._html(200, page_key(key, rec))
             return self._json(200, {
@@ -356,11 +490,12 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path == "/issue":
-            if not self._check_landing(qs):
-                return self._html(403, page_issue_form("Acceso no autorizado."))
             raw = self._body(1024 * 64) or b""
             form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"))
-            hwid = norm_hwid((form.get("hwid") or [""])[0])
+            tok = (qs.get("token") or form.get("token") or [""])[0]
+            if not (tok == LANDING_TOKEN or tok == ADMIN_TOKEN):
+                return self._html(403, page_issue_form("Acceso no autorizado."))
+            hwid = norm_hwid((form.get("hwid") or (qs.get("hwid") or [""]))[0])
             if not valid_hwid(hwid):
                 return self._html(400, page_issue_form("HWID invalido."))
             key, rec = issue_key(hwid)
