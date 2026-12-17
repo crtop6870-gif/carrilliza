@@ -213,11 +213,13 @@ def consume_ticket(tid):
         return True, ""
 
 
-def issue_key(hwid):
+def issue_key(hwid, hours=None):
     """Genera una key nueva. Si hwid viene vacio queda SIN ligar y se ata al
     primer dispositivo que la active. Si hwid viene, reutiliza la key activa
-    de ese mismo hwid."""
+    de ese mismo hwid. hours permite duracion personalizada (solo admin)."""
     now = int(time.time())
+    dur = float(hours) if hours else LICENSE_HOURS
+    if dur <= 0: dur = LICENSE_HOURS
     with LOCK:
         db = load_db()
         if hwid:
@@ -228,8 +230,8 @@ def issue_key(hwid):
         rec = {
             "hwid": hwid or "",
             "issued": now,
-            "expires": now + int(LICENSE_HOURS * 3600),
-            "hours": LICENSE_HOURS,
+            "expires": now + int(dur * 3600),
+            "hours": dur,
             "activated": False,
             "last_seen": 0,
         }
@@ -468,13 +470,22 @@ class Handler(BaseHTTPRequestHandler):
             if not (tok == LANDING_TOKEN or tok == ADMIN_TOKEN):
                 return self._json(403, {"ok": False, "error": "FORBIDDEN"})
             ticket = (qs.get("ticket") or form.get("ticket") or [""])[0]
-            if not (tok == ADMIN_TOKEN and not ticket):
+            is_admin = (tok == ADMIN_TOKEN)
+            custom_hours = None
+            if is_admin:
+                hraw = (qs.get("hours") or form.get("hours") or [""])[0]
+                if hraw:
+                    try:
+                        custom_hours = max(0.1, min(float(hraw), 24 * 365 * 10))
+                    except Exception:
+                        custom_hours = None
+            if not (is_admin and not ticket):
                 if not ticket:
                     return self._json(403, {"ok": False, "error": "TICKET_REQUERIDO"})
                 ok, code = consume_ticket(ticket)
                 if not ok:
                     return self._json(403, {"ok": False, "error": code})
-            key, rec = issue_key("")
+            key, rec = issue_key("", custom_hours)
             with LOCK:
                 db = load_db()
                 db["keys"][key]["hwid"] = ""
