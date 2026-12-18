@@ -39,7 +39,7 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "cambia-esto")
 LANDING_TOKEN = os.environ.get("LANDING_TOKEN", "cambia-este-token-landing")
 POSTBACK_TOKEN = os.environ.get("POSTBACK_TOKEN", LANDING_TOKEN + "-pb")
 LICENSE_HOURS = float(os.environ.get("LICENSE_HOURS", "4"))
-TICKET_TTL = int(os.environ.get("TICKET_TTL", "1800"))
+TICKET_TTL = int(os.environ.get("TICKET_TTL", "7200"))
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(ROOT, "data"))
 DIST_DIR = os.environ.get("DIST_DIR", os.path.join(ROOT, "dist"))
@@ -211,6 +211,35 @@ def consume_ticket(tid):
         db["tickets"][tid] = rec
         save_db(db)
         return True, ""
+
+
+def claim_ticket_for_ip(ip):
+    """Respaldo cuando la landing pierde la cookie cx_ticket (navegador distinto,
+    cookie vencida, etc.): canjea el ticket completado mas reciente de esa IP.
+    Devuelve (ticket_id, code)."""
+    if not ip:
+        return None, "SIN_TAREA"
+    now = int(time.time())
+    with LOCK:
+        db = load_db()
+        best = None
+        pending = False
+        for tid, rec in db["tickets"].items():
+            if rec.get("ip") != ip or rec.get("used") or rec.get("expires", 0) < now:
+                continue
+            if not rec.get("completed"):
+                pending = True
+                continue
+            if best is None or rec.get("completed_at", 0) > db["tickets"][best].get("completed_at", 0):
+                best = tid
+        if best is None:
+            return None, ("PENDIENTE" if pending else "SIN_TAREA")
+        rec = db["tickets"][best]
+        rec["used"] = True
+        rec["used_at"] = now
+        db["tickets"][best] = rec
+        save_db(db)
+        return best, ""
 
 
 def issue_key(hwid, hours=None):
@@ -417,6 +446,22 @@ class Handler(BaseHTTPRequestHandler):
                 "completed": bool(rec.get("completed")),
                 "used": bool(rec.get("used")),
                 "expires": rec.get("expires", 0),
+            })
+
+        if path == "/claim":
+            if not self._check_landing(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            ip = (qs.get("ip") or [""])[0][:64]
+            tid, code = claim_ticket_for_ip(ip)
+            if not tid:
+                return self._json(409 if code == "PENDIENTE" else 404,
+                                  {"ok": False, "error": code})
+            key, rec = issue_key("")
+            return self._json(200, {
+                "ok": True,
+                "key": key,
+                "expires": rec["expires"],
+                "hours": rec.get("hours", LICENSE_HOURS),
             })
 
         if path == "/postback" or path.startswith("/postback/"):
