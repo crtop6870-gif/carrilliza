@@ -21,7 +21,9 @@ Variables de entorno:
   DATA_DIR=./data
   DIST_DIR=./dist
 """
+import base64
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -31,6 +33,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8080"))
@@ -46,6 +49,13 @@ DIST_DIR = os.environ.get("DIST_DIR", os.path.join(ROOT, "dist"))
 DB_FILE = os.path.join(DATA_DIR, "db.json")
 MANIFEST_FILE = os.path.join(DIST_DIR, "manifest.json")
 EXE_FILE = os.path.join(DIST_DIR, "Externalxbox.exe")
+# Respaldo opcional de la base (keys/tickets) en un repo de GitHub, cifrado,
+# para que un reinicio de Render (disco efimero) no borre las keys.
+GH_BACKUP_TOKEN = os.environ.get("GH_BACKUP_TOKEN", "")
+GH_BACKUP_REPO = os.environ.get("GH_BACKUP_REPO", "crtop6870-gif/carrilliza")
+GH_BACKUP_PATH = os.environ.get("GH_BACKUP_PATH", "cxdata/db.enc")
+GH_BACKUP_BRANCH = os.environ.get("GH_BACKUP_BRANCH", "main")
+DATA_SECRET = os.environ.get("DATA_SECRET", "")
 
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(DIST_DIR, exist_ok=True)
@@ -54,9 +64,129 @@ LOCK = threading.Lock()
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
+def _empty_db():
+    return {"keys": {}, "revoked": [], "tickets": {}}
+
+
+def _gh_ready():
+    return bool(GH_BACKUP_TOKEN and DATA_SECRET)
+
+
+def _enc(data):
+    key = hashlib.sha256(DATA_SECRET.encode("utf-8")).digest()
+    nonce = secrets.token_bytes(16)
+    stream = bytearray()
+    ctr = 0
+    while len(stream) < len(data):
+        stream += hmac.new(key, nonce + ctr.to_bytes(4, "big"), hashlib.sha256).digest()
+        ctr += 1
+    return nonce + bytes(a ^ b for a, b in zip(data, stream))
+
+
+def _dec(blob):
+    key = hashlib.sha256(DATA_SECRET.encode("utf-8")).digest()
+    if len(blob) < 17:
+        raise ValueError("blob corto")
+    nonce, body = blob[:16], blob[16:]
+    stream = bytearray()
+    ctr = 0
+    while len(stream) < len(body):
+        stream += hmac.new(key, nonce + ctr.to_bytes(4, "big"), hashlib.sha256).digest()
+        ctr += 1
+    return bytes(a ^ b for a, b in zip(body, stream))
+
+
+def _gh_api(method, url, body=None, raw=False):
+    headers = {
+        "Authorization": "Bearer " + GH_BACKUP_TOKEN,
+        "User-Agent": "carrilliza-license",
+        "Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read()
+
+
+def _gh_pull_db(attempts=3):
+    url = (f"https://api.github.com/repos/{GH_BACKUP_REPO}/contents/"
+           f"{urllib.parse.quote(GH_BACKUP_PATH)}?ref={GH_BACKUP_BRANCH}")
+    for i in range(attempts):
+        try:
+            raw = _gh_api("GET", url, raw=True)
+            if not raw:
+                return None
+            # el archivo en el repo es el blob cifrado tal cual (la API ya
+            # decodifica el base64 al subirlo), asi que no se decodifica otra vez
+            db = json.loads(_dec(raw).decode("utf-8"))
+            if not isinstance(db, dict):
+                return None
+            db.setdefault("keys", {})
+            db.setdefault("revoked", [])
+            db.setdefault("tickets", {})
+            return db
+        except Exception as e:
+            print(f"[backup] pull err ({i + 1}/{attempts}): {e}", flush=True)
+            if "404" in str(e):
+                return None
+            time.sleep(1 + i)
+    return None
+
+
+def _gh_push_db(db):
+    url = f"https://api.github.com/repos/{GH_BACKUP_REPO}/contents/{urllib.parse.quote(GH_BACKUP_PATH)}"
+    sha = None
+    try:
+        cur = json.loads(_gh_api("GET", url + f"?ref={GH_BACKUP_BRANCH}").decode("utf-8"))
+        if isinstance(cur, dict):
+            sha = cur.get("sha")
+    except Exception:
+        pass
+    # no pisar un respaldo con datos con una base vacia (p.ej. si fallo la carga)
+    if sha and not db.get("keys") and not db.get("tickets"):
+        print("[backup] push omitido: base vacia y respaldo existente", flush=True)
+        return
+    payload = {
+        "message": "cx: sync data",
+        "content": base64.b64encode(_enc(json.dumps(db).encode("utf-8"))).decode("ascii"),
+        "branch": GH_BACKUP_BRANCH,
+    }
+    if sha:
+        payload["sha"] = sha
+    try:
+        _gh_api("PUT", url, body=payload)
+    except Exception as e:
+        print(f"[backup] push err: {e}", flush=True)
+
+
+def _write_local(db):
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=1)
+    os.replace(tmp, DB_FILE)
+
+
+_gh_loaded = False
+
+
 def load_db():
+    global _gh_loaded
     if not os.path.exists(DB_FILE):
-        return {"keys": {}, "revoked": [], "tickets": {}}
+        if not _gh_loaded:
+            _gh_loaded = True
+            if _gh_ready():
+                db = _gh_pull_db()
+                if db:
+                    try:
+                        _write_local(db)
+                    except Exception:
+                        pass
+                    return db
+        return _empty_db()
     try:
         with open(DB_FILE, "r", encoding="utf-8") as f:
             db = json.load(f)
@@ -65,14 +195,13 @@ def load_db():
             db.setdefault("tickets", {})
             return db
     except Exception:
-        return {"keys": {}, "revoked": [], "tickets": {}}
+        return _empty_db()
 
 
 def save_db(db):
-    tmp = DB_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(db, f, indent=1)
-    os.replace(tmp, DB_FILE)
+    _write_local(db)
+    if _gh_ready():
+        _gh_push_db(db)
 
 
 def sha256_file(path):
@@ -619,6 +748,36 @@ class Handler(BaseHTTPRequestHandler):
                 json.dump(m, f, indent=1)
             return self._json(200, {"ok": True, "manifest": get_manifest()})
 
+        if path == "/admin/import":
+            if not self._check_admin(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            d = self._read_json()
+            if not isinstance(d, dict) or not isinstance(d.get("keys"), dict):
+                return self._json(400, {"ok": False, "error": "DATOS_INVALIDOS"})
+            now = int(time.time())
+            with LOCK:
+                db = load_db()
+                added = 0
+                for k, rec in d["keys"].items():
+                    kk = norm_key(k)
+                    if not kk or not isinstance(rec, dict):
+                        continue
+                    rec = dict(rec)
+                    rec.setdefault("issued", now)
+                    rec.setdefault("expires", now + int(LICENSE_HOURS * 3600))
+                    rec.setdefault("hwid", "")
+                    rec.setdefault("activated", bool(rec.get("hwid")))
+                    rec.setdefault("last_seen", 0)
+                    db["keys"][kk] = rec
+                    added += 1
+                for r in (d.get("revoked") or []):
+                    rr = norm_key(r)
+                    if rr and rr not in db["revoked"]:
+                        db["revoked"].append(rr)
+                save_db(db)
+                total = len(db["keys"])
+            return self._json(200, {"ok": True, "imported": added, "total": total})
+
         if path == "/admin/revoke":
             if not self._check_admin(qs):
                 return self._json(403, {"ok": False, "error": "FORBIDDEN"})
@@ -637,7 +796,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    load_db()
     m = get_manifest()
+    print(f" Backup GH  : {'ON ' + GH_BACKUP_REPO if _gh_ready() else 'OFF'}", flush=True)
     print("=" * 60)
     print(" Carrilliza External - License Server")
     print(f" URL base   : {BASE_URL}")
