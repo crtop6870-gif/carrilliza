@@ -354,11 +354,23 @@ def claim_ticket_for_ip(ip):
         best = None
         pending = False
         for tid, rec in db["tickets"].items():
-            if rec.get("ip") != ip or rec.get("used") or rec.get("expires", 0) < now:
+            if rec.get("used") or rec.get("expires", 0) < now:
                 continue
+            same_ip = (rec.get("ip") == ip)
             if not rec.get("completed"):
-                pending = True
+                if same_ip:
+                    pending = True
                 continue
+            # misma IP: vale mientras el ticket no expire. Otra IP (cookie perdida,
+            # IP cambiada por CGNAT/datos moviles, reinicio del servidor): solo si la
+            # tarea se completo hace muy poco, para no cruzar tickets entre usuarios.
+            if not same_ip:
+                try:
+                    done_at = int(rec.get("completed_at", 0))
+                except Exception:
+                    done_at = 0
+                if done_at < now - 900:
+                    continue
             if best is None or rec.get("completed_at", 0) > db["tickets"][best].get("completed_at", 0):
                 best = tid
         if best is None:
@@ -627,7 +639,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"ok": False, "error": "FORBIDDEN"})
             with LOCK:
                 db = load_db()
-            return self._json(200, {"ok": True, "keys": db["keys"], "revoked": db.get("revoked", [])})
+            return self._json(200, {"ok": True, "keys": db["keys"], "revoked": db.get("revoked", []),
+                                     "tickets": db.get("tickets", {})})
 
         return self._json(404, {"ok": False, "error": "NO_ENCONTRADO"})
 
@@ -774,6 +787,14 @@ class Handler(BaseHTTPRequestHandler):
                     rr = norm_key(r)
                     if rr and rr not in db["revoked"]:
                         db["revoked"].append(rr)
+                # tickets (tareas en curso / completadas): solo se agregan los que
+                # faltan, nunca se pisan los que ya existen en el servidor
+                tk = d.get("tickets")
+                if isinstance(tk, dict):
+                    tks = db.setdefault("tickets", {})
+                    for tid, rec in tk.items():
+                        if isinstance(tid, str) and isinstance(rec, dict) and tid not in tks:
+                            tks[tid] = rec
                 save_db(db)
                 total = len(db["keys"])
             return self._json(200, {"ok": True, "imported": added, "total": total})
