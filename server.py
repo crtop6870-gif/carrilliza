@@ -353,9 +353,16 @@ def claim_ticket_for_ip(ip):
         db = load_db()
         best = None
         pending = False
+        recent_any = False
         for tid, rec in db["tickets"].items():
             if rec.get("used") or rec.get("expires", 0) < now:
                 continue
+            try:
+                created = int(rec.get("created", 0))
+            except Exception:
+                created = 0
+            if created >= now - 900:
+                recent_any = True
             same_ip = (rec.get("ip") == ip)
             if not rec.get("completed"):
                 if same_ip:
@@ -374,7 +381,9 @@ def claim_ticket_for_ip(ip):
             if best is None or rec.get("completed_at", 0) > db["tickets"][best].get("completed_at", 0):
                 best = tid
         if best is None:
-            return None, ("PENDIENTE" if pending else "SIN_TAREA")
+            if pending or recent_any:
+                return None, "PENDIENTE"
+            return None, "SIN_TAREA"
         rec = db["tickets"][best]
         rec["used"] = True
         rec["used_at"] = now
