@@ -8,7 +8,7 @@ Endpoints:
   POST /activate                  {key, hwid} -> valida, activa y devuelve manifest
   POST /verify                    {key, hwid} -> valida licencia vigente
   GET  /manifest.json             version actual del cheat + sha256 + url de descarga
-  GET  /download/Externalxbox.exe descarga el exe publicado
+  GET  /download/Carrillizaext.exe descarga el exe publicado (alias /download/Externalxbox.exe)
   POST /admin/publish?token=...&version=1.0.1   (body = exe) publica actualizacion
   GET  /admin/keys?token=...      lista keys
   POST /admin/revoke?token=...&key=XXXX-...     revoca una key
@@ -48,7 +48,7 @@ DATA_DIR = os.environ.get("DATA_DIR", os.path.join(ROOT, "data"))
 DIST_DIR = os.environ.get("DIST_DIR", os.path.join(ROOT, "dist"))
 DB_FILE = os.path.join(DATA_DIR, "db.json")
 MANIFEST_FILE = os.path.join(DIST_DIR, "manifest.json")
-EXE_FILE = os.path.join(DIST_DIR, "Externalxbox.exe")
+EXE_FILE = os.path.join(DIST_DIR, "Carrillizaext.exe")
 # Respaldo opcional de la base (keys/tickets) en un repo de GitHub, cifrado,
 # para que un reinicio de Render (disco efimero) no borre las keys.
 GH_BACKUP_TOKEN = os.environ.get("GH_BACKUP_TOKEN", "")
@@ -223,10 +223,10 @@ def get_manifest():
     if m is None and os.path.exists(EXE_FILE):
         m = {
             "version": "1.0.0",
-            "file": "Externalxbox.exe",
+            "file": "Carrillizaext.exe",
             "sha256": sha256_file(EXE_FILE),
             "size": os.path.getsize(EXE_FILE),
-            "url": "/download/Externalxbox.exe",
+            "url": "/download/Carrillizaext.exe",
             "published_at": int(time.time()),
         }
         with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
@@ -634,13 +634,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(503, {"ok": False, "error": "SIN_ACTUALIZACION"})
             return self._json(200, m)
 
-        if path == "/download/Externalxbox.exe":
+        if path in ("/download/Carrillizaext.exe", "/download/Externalxbox.exe"):
             if not os.path.exists(EXE_FILE):
                 return self._json(404, {"ok": False, "error": "NO_ENCONTRADO"})
             with open(EXE_FILE, "rb") as f:
                 data = f.read()
             return self._send(200, data, "application/octet-stream", {
-                "Content-Disposition": 'attachment; filename="Externalxbox.exe"'
+                "Content-Disposition": 'attachment; filename="Carrillizaext.exe"'
             })
 
         if path == "/admin/keys":
@@ -760,10 +760,10 @@ class Handler(BaseHTTPRequestHandler):
             os.replace(tmp, EXE_FILE)
             m = {
                 "version": version,
-                "file": "Externalxbox.exe",
+                "file": "Carrillizaext.exe",
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "size": len(data),
-                "url": "/download/Externalxbox.exe",
+                "url": "/download/Carrillizaext.exe",
                 "published_at": int(time.time()),
             }
             with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
