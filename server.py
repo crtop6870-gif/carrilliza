@@ -663,7 +663,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {
                 "ok": True,
                 "service": "carrilliza-license",
-                "version": "2026-12-26-keylog",
+                "version": "2026-12-26-unrevoke",
                 "uptime": int(time.time() - STARTED_AT),
                 "self_ping": dict(SELF_PING_STATS),
             })
@@ -948,6 +948,20 @@ class Handler(BaseHTTPRequestHandler):
                         rev.append(key)
                     save_db(db)
                     return self._json(200, {"ok": True, "revoked": key})
+            return self._json(404, {"ok": False, "error": "KEY_INVALIDA"})
+
+        if path == "/admin/unrevoke":
+            if not self._check_admin(qs):
+                return self._json(403, {"ok": False, "error": "FORBIDDEN"})
+            key = norm_key((qs.get("key") or [""])[0])
+            with LOCK:
+                db = load_db()
+                if key in db["keys"]:
+                    rev = db.setdefault("revoked", [])
+                    if key in rev:
+                        rev.remove(key)
+                        save_db(db)
+                    return self._json(200, {"ok": True, "unrevoked": key, "revoked": False})
             return self._json(404, {"ok": False, "error": "KEY_INVALIDA"})
 
         return self._json(404, {"ok": False, "error": "NO_ENCONTRADO"})
