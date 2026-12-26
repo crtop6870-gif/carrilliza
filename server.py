@@ -20,6 +20,10 @@ Variables de entorno:
   LICENSE_HOURS=4
   DATA_DIR=./data
   DIST_DIR=./dist
+  SELF_PING=1                         (auto-ping a /health para no dormir en Render)
+  SELF_PING_INTERVAL=300              (segundos entre auto-pings)
+  GH_BACKUP_TOKEN=...                 (PAT con Contents RW en GH_BACKUP_REPO)
+  DATA_SECRET=...                     (secreto para cifrar la db en GitHub)
 """
 import base64
 import hashlib
@@ -56,11 +60,16 @@ GH_BACKUP_REPO = os.environ.get("GH_BACKUP_REPO", "crtop6870-gif/carrilliza")
 GH_BACKUP_PATH = os.environ.get("GH_BACKUP_PATH", "cxdata/db.enc")
 GH_BACKUP_BRANCH = os.environ.get("GH_BACKUP_BRANCH", "main")
 DATA_SECRET = os.environ.get("DATA_SECRET", "")
+GH_DIST_DIR = os.environ.get("GH_BACKUP_DIST_DIR", "cxdata")
+SELF_PING = os.environ.get("SELF_PING", "1") != "0"
+SELF_PING_INTERVAL = int(os.environ.get("SELF_PING_INTERVAL", "300"))
 
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(DIST_DIR, exist_ok=True)
 
 LOCK = threading.Lock()
+STARTED_AT = time.time()
+SELF_PING_STATS = {"attempts": 0, "ok": 0, "last_ok": 0, "last_err": 0, "last_error": ""}
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -163,6 +172,93 @@ def _gh_push_db(db):
         print(f"[backup] push err: {e}", flush=True)
 
 
+def _gh_put_file(path, data, message):
+    url = f"https://api.github.com/repos/{GH_BACKUP_REPO}/contents/{urllib.parse.quote(path)}"
+    sha = None
+    try:
+        cur = json.loads(_gh_api("GET", url + f"?ref={GH_BACKUP_BRANCH}").decode("utf-8"))
+        if isinstance(cur, dict):
+            sha = cur.get("sha")
+    except Exception:
+        pass
+    payload = {
+        "message": message,
+        "content": base64.b64encode(data).decode("ascii"),
+        "branch": GH_BACKUP_BRANCH,
+    }
+    if sha:
+        payload["sha"] = sha
+    _gh_api("PUT", url, body=payload)
+
+
+def _gh_get_file(path):
+    url = (f"https://api.github.com/repos/{GH_BACKUP_REPO}/contents/"
+           f"{urllib.parse.quote(path)}?ref={GH_BACKUP_BRANCH}")
+    return _gh_api("GET", url, raw=True)
+
+
+_dist_last_try = 0.0
+
+
+def _gh_pull_dist():
+    if not _gh_ready():
+        return False
+    try:
+        mraw = _gh_get_file(GH_DIST_DIR + "/manifest.json")
+        exe = _gh_get_file(GH_DIST_DIR + "/Carrillizaext.exe")
+        m = json.loads(mraw.decode("utf-8"))
+        if not isinstance(m, dict) or not m.get("sha256"):
+            return False
+        if hashlib.sha256(exe).hexdigest() != m.get("sha256"):
+            print("[dist] pull err: sha256 no coincide", flush=True)
+            return False
+        if m.get("size") and int(m["size"]) != len(exe):
+            print("[dist] pull err: tamano no coincide", flush=True)
+            return False
+        os.makedirs(DIST_DIR, exist_ok=True)
+        tmp = EXE_FILE + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(exe)
+        os.replace(tmp, EXE_FILE)
+        tmp = MANIFEST_FILE + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(mraw)
+        os.replace(tmp, MANIFEST_FILE)
+        print(f"[dist] recuperado de GitHub version={m.get('version')}", flush=True)
+        return True
+    except Exception as e:
+        print(f"[dist] pull err: {e}", flush=True)
+        return False
+
+
+def ensure_dist():
+    global _dist_last_try
+    if os.path.exists(EXE_FILE) and os.path.exists(MANIFEST_FILE):
+        return True
+    if not _gh_ready():
+        return False
+    if time.time() - _dist_last_try < 60:
+        return False
+    _dist_last_try = time.time()
+    return _gh_pull_dist()
+
+
+def _gh_push_dist():
+    if not _gh_ready():
+        return False
+    try:
+        with open(EXE_FILE, "rb") as f:
+            exe = f.read()
+        with open(MANIFEST_FILE, "rb") as f:
+            man = f.read()
+        _gh_put_file(GH_DIST_DIR + "/Carrillizaext.exe", exe, "cx: sync cheat")
+        _gh_put_file(GH_DIST_DIR + "/manifest.json", man, "cx: sync manifest")
+        return True
+    except Exception as e:
+        print(f"[dist] push err: {e}", flush=True)
+        return False
+
+
 def _write_local(db):
     tmp = DB_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -198,9 +294,9 @@ def load_db():
         return _empty_db()
 
 
-def save_db(db):
+def save_db(db, cloud=True):
     _write_local(db)
-    if _gh_ready():
+    if cloud and _gh_ready():
         _gh_push_db(db)
 
 
@@ -213,6 +309,7 @@ def sha256_file(path):
 
 
 def get_manifest():
+    ensure_dist()
     m = None
     if os.path.exists(MANIFEST_FILE):
         try:
@@ -290,7 +387,7 @@ def create_ticket(ip=""):
             "completed": False,
             "used": False,
         }
-        save_db(db)
+        save_db(db, cloud=False)
         return tid
 
 
@@ -317,7 +414,7 @@ def complete_ticket(tid, ip="", unique_id=""):
         rec["postback_ip"] = ip
         rec["unique_id"] = unique_id
         db["tickets"][tid] = rec
-        save_db(db)
+        save_db(db, cloud=False)
         return True
 
 
@@ -338,7 +435,7 @@ def consume_ticket(tid):
         rec["used"] = True
         rec["used_at"] = now
         db["tickets"][tid] = rec
-        save_db(db)
+        save_db(db, cloud=False)
         return True, ""
 
 
@@ -388,7 +485,7 @@ def claim_ticket_for_ip(ip):
         rec["used"] = True
         rec["used_at"] = now
         db["tickets"][best] = rec
-        save_db(db)
+        save_db(db, cloud=False)
         return best, ""
 
 
@@ -552,7 +649,13 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(u.query)
 
         if path == "/" or path == "/health":
-            return self._json(200, {"ok": True, "service": "carrilliza-license"})
+            return self._json(200, {
+                "ok": True,
+                "service": "carrilliza-license",
+                "version": "2026-12-26-selfping",
+                "uptime": int(time.time() - STARTED_AT),
+                "self_ping": dict(SELF_PING_STATS),
+            })
 
         if path == "/issue":
             if not self._check_landing(qs):
@@ -636,6 +739,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in ("/download/Carrillizaext.exe", "/download/Externalxbox.exe"):
             if not os.path.exists(EXE_FILE):
+                ensure_dist()
+            if not os.path.exists(EXE_FILE):
                 return self._json(404, {"ok": False, "error": "NO_ENCONTRADO"})
             with open(EXE_FILE, "rb") as f:
                 data = f.read()
@@ -685,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 db = load_db()
                 db["keys"][key]["hwid"] = ""
-                save_db(db)
+                save_db(db, cloud=False)
             fmt = (qs.get("format") or form.get("format") or [""])[0]
             if fmt == "html":
                 return self._html(200, page_key(key, rec))
@@ -736,7 +841,7 @@ class Handler(BaseHTTPRequestHandler):
                 rec["last_seen"] = now
                 rec["activated"] = True
                 db["keys"][key] = rec
-                save_db(db)
+                save_db(db, cloud=not is_verify)
             m = get_manifest()
             return self._json(200, {
                 "ok": True,
@@ -768,6 +873,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
                 json.dump(m, f, indent=1)
+            _gh_push_dist()
             return self._json(200, {"ok": True, "manifest": get_manifest()})
 
         if path == "/admin/import":
@@ -825,10 +931,43 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"ok": False, "error": "NO_ENCONTRADO"})
 
 
+def _self_ping_loop():
+    url = BASE_URL.rstrip("/") + "/health"
+    time.sleep(min(20, max(5, SELF_PING_INTERVAL)))
+    while True:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "carrilliza-selfping"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                resp.read()
+            SELF_PING_STATS["attempts"] += 1
+            SELF_PING_STATS["ok"] += 1
+            SELF_PING_STATS["last_ok"] = int(time.time())
+            SELF_PING_STATS["last_error"] = ""
+            print(f"[selfping] ok {time.strftime('%H:%M:%S')}", flush=True)
+        except Exception as e:
+            SELF_PING_STATS["attempts"] += 1
+            SELF_PING_STATS["last_err"] += 1
+            SELF_PING_STATS["last_error"] = str(e)[:200]
+            print(f"[selfping] err {time.strftime('%H:%M:%S')}: {e}", flush=True)
+        time.sleep(max(30, SELF_PING_INTERVAL))
+
+
+def _start_self_ping():
+    if not SELF_PING:
+        return False
+    low = BASE_URL.lower()
+    if ("127.0.0.1" in low or "localhost" in low) and os.environ.get("SELF_PING_FORCE") != "1":
+        return False
+    threading.Thread(target=_self_ping_loop, name="selfping", daemon=True).start()
+    return True
+
+
 def main():
     load_db()
+    ensure_dist()
     m = get_manifest()
     print(f" Backup GH  : {'ON ' + GH_BACKUP_REPO if _gh_ready() else 'OFF'}", flush=True)
+    print(f" Self-ping  : {'ON cada ' + str(SELF_PING_INTERVAL) + 's' if _start_self_ping() else 'OFF'}", flush=True)
     print("=" * 60)
     print(" Carrilliza External - License Server")
     print(f" URL base   : {BASE_URL}")
