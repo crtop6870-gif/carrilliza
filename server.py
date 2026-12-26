@@ -489,7 +489,7 @@ def claim_ticket_for_ip(ip):
         return best, ""
 
 
-def issue_key(hwid, hours=None):
+def issue_key(hwid, hours=None, ip="", source="admin"):
     """Genera una key nueva. Si hwid viene vacio queda SIN ligar y se ata al
     primer dispositivo que la active. Si hwid viene, reutiliza la key activa
     de ese mismo hwid. hours permite duracion personalizada (solo admin)."""
@@ -510,6 +510,8 @@ def issue_key(hwid, hours=None):
             "hours": dur,
             "activated": False,
             "last_seen": 0,
+            "ip": (ip or "")[:64],
+            "source": (source or "")[:32],
         }
         db["keys"][key] = rec
         save_db(db)
@@ -642,6 +644,15 @@ class Handler(BaseHTTPRequestHandler):
         tok = (qs.get("token") or [""])[0]
         return tok == LANDING_TOKEN or tok == ADMIN_TOKEN
 
+    def _client_ip(self):
+        xff = self.headers.get("X-Forwarded-For", "")
+        if xff:
+            return xff.split(",")[0].strip()[:64]
+        try:
+            return str(self.client_address[0])[:64]
+        except Exception:
+            return ""
+
     # ---------------- GET ----------------
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
@@ -652,7 +663,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {
                 "ok": True,
                 "service": "carrilliza-license",
-                "version": "2026-12-26-selfping",
+                "version": "2026-12-26-keylog",
                 "uptime": int(time.time() - STARTED_AT),
                 "self_ping": dict(SELF_PING_STATS),
             })
@@ -664,7 +675,7 @@ class Handler(BaseHTTPRequestHandler):
             if hwid:
                 if not valid_hwid(hwid):
                     return self._html(400, page_issue_form("HWID invalido."))
-                key, rec = issue_key(hwid)
+                key, rec = issue_key(hwid, ip=self._client_ip(), source="issue")
                 return self._html(200, page_key(key, rec))
             return self._html(200, page_issue_form())
 
@@ -709,7 +720,8 @@ class Handler(BaseHTTPRequestHandler):
             if not tid:
                 return self._json(409 if code == "PENDIENTE" else 404,
                                   {"ok": False, "error": code})
-            key, rec = issue_key("")
+            trec = get_ticket(tid) or {}
+            key, rec = issue_key("", ip=(trec.get("ip") or ip), source="landing")
             return self._json(200, {
                 "ok": True,
                 "key": key,
@@ -780,13 +792,18 @@ class Handler(BaseHTTPRequestHandler):
                         custom_hours = max(0.1, min(float(hraw), 24 * 365 * 10))
                     except Exception:
                         custom_hours = None
-            if not (is_admin and not ticket):
+            ticket_ip = ""
+            from_landing = not (is_admin and not ticket)
+            if from_landing:
                 if not ticket:
                     return self._json(403, {"ok": False, "error": "TICKET_REQUERIDO"})
+                trec = get_ticket(ticket) or {}
+                ticket_ip = trec.get("ip", "")
                 ok, code = consume_ticket(ticket)
                 if not ok:
                     return self._json(403, {"ok": False, "error": code})
-            key, rec = issue_key("", custom_hours)
+            issue_ip = ticket_ip if from_landing else self._client_ip()
+            key, rec = issue_key("", custom_hours, ip=issue_ip, source=("landing" if from_landing else "admin"))
             with LOCK:
                 db = load_db()
                 db["keys"][key]["hwid"] = ""
@@ -810,7 +827,7 @@ class Handler(BaseHTTPRequestHandler):
             hwid = norm_hwid((form.get("hwid") or (qs.get("hwid") or [""]))[0])
             if not valid_hwid(hwid):
                 return self._html(400, page_issue_form("HWID invalido."))
-            key, rec = issue_key(hwid)
+            key, rec = issue_key(hwid, ip=self._client_ip(), source="issue")
             return self._html(200, page_key(key, rec))
 
         if path == "/activate" or path == "/verify":
@@ -839,6 +856,11 @@ class Handler(BaseHTTPRequestHandler):
                 if now > rec.get("expires", 0):
                     return self._json(403, {"ok": False, "error": "KEY_EXPIRADA", "expires": rec.get("expires", 0)})
                 rec["last_seen"] = now
+                rec["last_ip"] = self._client_ip()
+                if not rec.get("activated_at"):
+                    rec["activated_at"] = now
+                if not rec.get("activated_ip"):
+                    rec["activated_ip"] = rec["last_ip"]
                 rec["activated"] = True
                 db["keys"][key] = rec
                 save_db(db, cloud=not is_verify)
